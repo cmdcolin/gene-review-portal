@@ -5,6 +5,11 @@ review portal**: a page of the predicted models that disagree with the
 reference, each with a JBrowse screenshot of the locus, a verdict, and a link
 that opens the same view live.
 
+Live view:
+
+- [Tiberius on human chr22](https://jbrowse.org/demos/tiberius_review/), read
+  against GENCODE 49
+
 A gene finder returns tens of thousands of models and no way to tell which are
 wrong. Comparing them against an existing annotation sorts the disagreements
 into four kinds, and only those need a person.
@@ -37,9 +42,8 @@ screenshots; `--no-capture` builds the same page with links and no pictures.
 
 ## Gallery
 
-[Tiberius on human chr22](https://jbrowse.org/demos/tiberius_review/), read
-against GENCODE 49: a merged model, with the junctions that disagree and the
-reference genes it spans.
+The Tiberius view on chr22 shows a merged model, with the junctions that
+disagree and the reference genes it spans.
 
 ![A merged Tiberius model on chr22 over two GENCODE genes](docs/review-tiberius.png)
 
