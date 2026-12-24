@@ -10,7 +10,7 @@ pnpm format
 
 CI runs these on every push.
 
-`lib/saved.mjs` and `lib/errors.mjs` are the same files in
+`lib/saved.mjs`, `lib/errors.mjs` and `docs/film.mjs` are the same files in
 variant-review-portal: change both.
 
 ## Test
@@ -39,14 +39,15 @@ fixture missed the bug for as long as it did.
 
 ## Screenshots
 
-`docs/shoot.mjs` rebuilds the README's screenshots in light mode:
-`docs/review-page.png` from the test fixture against a JBrowse build, and
-`docs/review-tiberius.png` from the hosted
-[Tiberius demo](https://jbrowse.org/demos/tiberius_review/).
+`docs/shoot.mjs` rebuilds the README's pictures in `docs/gallery/`, in light
+mode: a card of each class and the GIF of a review, whose steps and captions are
+in the script. It draws this checkout's page over the data and captures of the
+hosted [Tiberius demo](https://jbrowse.org/demos/tiberius_review/), so a picture
+can be retaken before the demo is redeployed. The GIF needs `ffmpeg`.
 
 ```bash
-node docs/shoot.mjs                       # jbrowse create, needs the network
-node docs/shoot.mjs <jbrowse-web/build>   # a build you already have
+node docs/shoot.mjs
+node docs/shoot.mjs only=review
 ```
 
 `bin/frame-card.mjs` frames a single card out of a built portal — the picture to

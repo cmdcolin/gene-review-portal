@@ -1,132 +1,90 @@
-// Rebuild the README's screenshots, in light mode. Nothing else reads them, and
-// they go stale the moment the page changes, so the command that makes them is
-// checked in beside them rather than living in somebody's shell history.
-//
-//   node docs/shoot.mjs                       # jbrowse create, needs the network
-//   node docs/shoot.mjs <jbrowse-web/build>   # a build you already have
-//
-// The first is pnpm test's own fixture, so the models in the picture are the
-// ones the suite asserts about, and the captures are a real JBrowse. The second
-// is the hosted Tiberius demo. Needs puppeteer, same as test/browser.mjs.
-import { execFileSync } from 'node:child_process'
+// Rebuild the README's pictures, in light mode, from the hosted Tiberius demo:
+// a card of each class and a film of a review, drawn with this checkout's page
+// over the demo's data and captures.
+//   node docs/shoot.mjs
+//   node docs/shoot.mjs only=review,novel-locus
+// Needs puppeteer's Chrome, or PUPPETEER_EXECUTABLE_PATH, and ffmpeg.
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 
 import { launch } from 'puppeteer'
 
-const HERE = import.meta.dirname
-const appDir = process.argv[2]
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gene-review-shots-'))
-const fixture = path.join(tmp, 'fixture')
-const portal = path.join(tmp, 'portal')
+import { film, serveCurrent, settled } from './film.mjs'
 
-execFileSync(
-  'node',
-  [path.join(HERE, '..', 'test', 'make-fixture.mjs'), fixture],
+const DEMO = 'https://jbrowse.org/demos/tiberius_review/'
+const CARDS = {
+  'merged-model': 'g14001.t1',
+  'structure-conflict': 'g13516.t1',
+  'novel-locus': 'g13494.t1',
+  'novel-coding': 'g13951.t1',
+}
+const STEPS = [
   {
-    stdio: 'inherit',
+    says: '135 of 559 models on chr22 disagree with GENCODE',
+    ms: 2600,
   },
-)
-execFileSync(
-  'node',
-  [
-    path.join(HERE, '..', 'bin', 'make-portal.mjs'),
-    '--prediction',
-    path.join(fixture, 'prediction.gff3'),
-    '--reference',
-    path.join(fixture, 'reference.gff3'),
-    '--fasta',
-    path.join(fixture, 'genome.fa'),
-    '--assembly',
-    'fixture',
-    '--title',
-    'Fixture gene models',
-    ...(appDir ? ['--app-dir', appDir] : ['--with-app']),
-    '--width',
-    '1200',
-    '--height',
-    '450',
-    '--out',
-    portal,
-  ],
-  { stdio: 'inherit' },
-)
+  { key: 'j', says: 'One model runs through IL17REL and TTLL8', ms: 3000 },
+  { key: '2', says: 'Needs editing', ms: 1500 },
+  { key: 'j', says: "Next: neither intron is one of MICAL3's", ms: 3000 },
+  { key: '2', says: 'Needs editing', ms: 1500 },
+  {
+    click: '[data-cls="novel-locus"]:not(article)',
+    show: '.card[data-current]',
+    says: 'Novel loci only: five exons, and no spliced read joins them',
+    ms: 3400,
+  },
+  { key: '3', says: 'Reject', ms: 2600 },
+]
 
-// 852 ends the frame on the second card's heading, with the cursor bar beside
-// it — a queue rather than a single card, and no ragged cut through the middle
-// of a capture.
-const current = id => `.card[data-id="${id}"][data-current]`
+const only = process.argv
+  .slice(2)
+  .find(arg => arg.startsWith('only='))
+  ?.slice('only='.length)
+  .split(',')
+const wanted = name => !only || only.includes(name)
 
+const out = path.join(import.meta.dirname, 'gallery')
+fs.mkdirSync(out, { recursive: true })
 const browser = await launch({
-  headless: true,
+  executablePath: process.env.PUPPETEER_EXECUTABLE_PATH,
   args: ['--no-sandbox'],
 })
-const lightPage = async () => {
-  const page = await browser.newPage()
+async function openDemo(height) {
+  // the demo's storage is its own, so the cards carry none of the film's answers
+  const context = await browser.createBrowserContext()
+  const page = await context.newPage()
+  await page.setViewport({ width: 1180, height })
   await page.emulateMediaFeatures([
     { name: 'prefers-color-scheme', value: 'light' },
+    { name: 'prefers-reduced-motion', value: 'reduce' },
   ])
-  await page.setViewport({ width: 1280, height: 852 })
+  await serveCurrent(page, DEMO)
+  await page.goto(DEMO, { waitUntil: 'networkidle0' })
   return page
 }
-const save = async (page, name) => {
-  const file = path.join(HERE, name)
-  await page.screenshot({ path: file })
-  console.log(
-    `${path.relative(process.cwd(), file)} ${fs.statSync(file).size} bytes`,
-  )
-  await page.close()
-}
-{
-  const page = await lightPage()
-  await page.goto(`file://${path.join(portal, 'index.html')}`, {
-    waitUntil: 'load',
-  })
-  await page.evaluate(() => {
-    localStorage.clear()
-  })
-  await page.reload({ waitUntil: 'load' })
-  const ids = await page.$$eval('.card', els =>
-    els.map((/** @type {any} */ e) => e.dataset.id),
-  )
-  // a queue mid-review says more than an untouched one: one card judged, the
-  // progress bar carrying it, the cursor moved on. The key handlers only exist
-  // once React has hydrated, and a press before that lands on nothing and is
-  // gone — so each one repeats until the DOM shows it took.
-  const press = async (key, landed, arg) => {
-    for (let i = 0; i < 40; i++) {
-      await page.keyboard.press(key)
-      // half a second of polling after each press, so a landed one is seen
-      // long before the loop would send a second and move the cursor twice
-      for (let j = 0; j < 10; j++) {
-        if (await page.evaluate(landed, arg)) {
-          return
-        }
-        await new Promise(r => setTimeout(r, 50))
-      }
-    }
-    throw new Error(`${key} never took effect`)
+try {
+  if (wanted('review')) {
+    await film(await openDemo(1130), STEPS, path.join(out, 'review.gif'))
   }
-  await press('j', sel => !!document.querySelector(sel), current(ids[0]))
-  await press(
-    '2',
-    sel => document.querySelector(sel)?.dataset.verdict === 'edit',
-    current(ids[0]),
-  )
-  await press('j', sel => !!document.querySelector(sel), current(ids[1]))
-  await page.evaluate(() => {
-    window.scrollTo(0, 0)
-  })
-  await new Promise(r => setTimeout(r, 400))
-  await save(page, 'review-page.png')
+  if (Object.keys(CARDS).some(wanted)) {
+    const page = await openDemo(1500)
+    // a header that scrolls away rather than covering the card, and as much
+    // room on a card's right as on its left
+    await page.addStyleTag({
+      content:
+        'header { position: static } .card { padding-right: 15px; border-top-color: transparent }',
+    })
+    for (const [name, id] of Object.entries(CARDS).filter(([n]) => wanted(n))) {
+      const card = /** @type {import('puppeteer').ElementHandle} */ (
+        await page.$(`.card[data-id="${id}"]`)
+      )
+      await card.scrollIntoView()
+      await settled(page)
+      await card.screenshot({
+        path: path.join(out, `${name}.png`),
+      })
+    }
+  }
+} finally {
+  await browser.close()
 }
-{
-  const page = await lightPage()
-  await page.goto('https://jbrowse.org/demos/tiberius_review/', {
-    waitUntil: 'networkidle0',
-  })
-  await save(page, 'review-tiberius.png')
-}
-await browser.close()
-fs.rmSync(tmp, { recursive: true, force: true })
