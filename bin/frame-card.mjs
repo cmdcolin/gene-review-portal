@@ -13,6 +13,10 @@ import { launch } from 'puppeteer'
 
 import { serveStatic } from '../lib/serve.mjs'
 
+import { reportErrors } from '../lib/errors.mjs'
+
+reportErrors('frame-card')
+
 const CLASS_LABELS = {
   merge: 'Merged model',
   'structure-conflict': 'Structure conflict',
@@ -75,13 +79,11 @@ try {
   await page.setViewport({ width, height: 1400, deviceScaleFactor: 2 })
   await page.goto(`${server.url}/index.html`, { waitUntil: 'networkidle0' })
 
-  const cls = await page.evaluate(
-    id =>
-      [...document.querySelectorAll('.card')].find(c =>
-        c.textContent.includes(id),
-      )?.dataset.cls,
-    opts.card,
-  )
+  const cls = await page.evaluate(id => {
+    /** @type {NodeListOf<HTMLElement>} */
+    const cards = document.querySelectorAll('.card')
+    return [...cards].find(c => c.textContent.includes(id))?.dataset.cls
+  }, opts.card)
   if (!cls) {
     throw new Error(`no card for ${opts.card} in ${opts.portal}`)
   }
@@ -101,6 +103,7 @@ try {
   await page.evaluate(
     () =>
       new Promise(resolve => {
+        /** @type {HTMLImageElement | null} */
         const shot = document.querySelector('.card .shot')
         if (!shot || shot.complete) {
           requestAnimationFrame(() => requestAnimationFrame(resolve))
@@ -111,7 +114,8 @@ try {
   )
 
   const bottom = await page.evaluate(() => {
-    const r = document.querySelector('.card').getBoundingClientRect()
+    const card = /** @type {Element} */ (document.querySelector('.card'))
+    const r = card.getBoundingClientRect()
     return r.bottom + window.scrollY
   })
   await page.screenshot({

@@ -16,6 +16,8 @@ import {
   sessionFor,
 } from '../lib/capture.mjs'
 import { classify, CLASSES, conflictBed } from '../lib/classify.mjs'
+import { readAliases, readGff } from '../lib/gff.mjs'
+import { evidenceTable } from '../lib/measurements.mjs'
 import { renderPage } from '../lib/page.mjs'
 import {
   buildConfig,
@@ -23,6 +25,9 @@ import {
   hubTracks,
   hubUrl,
   portalIdOf,
+  prepareBams,
+  prepareFasta,
+  prepareGff,
   trackFromHub,
   usesCsi,
 } from '../lib/prepare.mjs'
@@ -47,7 +52,7 @@ function check(name, actual, expected) {
   }
 }
 
-const { rows, tally, total } = classify({
+const { rows, tally, total } = await classify({
   predictionFile: path.join(FIXTURE, 'prediction.gff3'),
   referenceFile: path.join(FIXTURE, 'reference.gff3'),
 })
@@ -157,7 +162,7 @@ check('novel loci are the ones off the annotated contig', novel, [
 ])
 
 // Restricting to a contig must not reclassify what stays in scope.
-const scoped = classify({
+const scoped = await classify({
   predictionFile: path.join(FIXTURE, 'prediction.gff3'),
   referenceFile: path.join(FIXTURE, 'reference.gff3'),
   refNames: new Set(['ctgA']),
@@ -176,7 +181,7 @@ check('--region drops the other contig only', scoped.tally, {
 // LINCX is the exception and is not a bug: the classes are written for a
 // coding-gene predictor, so a lncRNA model lands in novel-coding even when the
 // reference is the same file.
-const self = classify({
+const self = await classify({
   predictionFile: path.join(FIXTURE, 'reference.gff3'),
   referenceFile: path.join(FIXTURE, 'reference.gff3'),
 })
@@ -223,6 +228,7 @@ const PRED_EXONS = [
   [1530, 1700],
   [2000, 2200],
 ]
+/** @param {number[]} exon */
 const tenKbOn = ([s, e]) => [s + 10000, e + 10000]
 const strandDir = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-strand-'))
 const writeGff = (name, lines) => {
@@ -230,7 +236,7 @@ const writeGff = (name, lines) => {
   fs.writeFileSync(file, `##gff-version 3\n${lines.join('\n')}\n`)
   return file
 }
-const strandRows = classify({
+const { rows: strandRows } = await classify({
   predictionFile: writeGff('prediction.gff3', [
     ...gffModel('plus', '+', PRED_EXONS, false),
     ...gffModel('minus', '-', PRED_EXONS.map(tenKbOn), false),
@@ -239,7 +245,7 @@ const strandRows = classify({
     ...gffModel('PLUSG', '+', REF_EXONS, true),
     ...gffModel('MINUSG', '-', REF_EXONS.map(tenKbOn), true),
   ]),
-}).rows
+})
 const siteOf = id =>
   strandRows.find(r => r.id === id)?.conflicts.map(c => c.label)
 check('on the plus strand the moved site is the acceptor', siteOf('plus.t1'), [
@@ -249,6 +255,445 @@ check(
   'and the same intron on the minus strand is the donor',
   siteOf('minus.t1'),
   ['donor-30'],
+)
+
+// ---- annotations as they are published ----------------------------------
+
+const row = (contig, type, start, end, attributes, strand = '+') =>
+  [contig, 'x', type, start, end, '.', strand, '.', attributes].join('\t')
+const blocks = (contig, type, exons, attributes) =>
+  exons.map(([start, end]) => row(contig, type, start, end, attributes))
+const predictionOn = (contig, id = 'g1.t1') => [
+  row(contig, 'transcript', 1000, 2200, `ID=${id}`),
+  ...blocks(contig, 'exon', REF_EXONS, `Parent=${id}`),
+]
+const geneOn = (
+  contig,
+  { gene = 'gene', transcript = 'mRNA', type = 'biotype=protein_coding' } = {},
+) => [
+  row(contig, gene, 1000, 2200, `ID=G;Name=GENE;${type}`),
+  row(contig, transcript, 1000, 2200, 'ID=T;Parent=G'),
+  ...blocks(contig, 'exon', REF_EXONS, 'Parent=T'),
+]
+let written = 0
+// `/tmp/…/p12.gff3` is `p.gff3`
+const unnumbered = message =>
+  message
+    .replaceAll(`${strandDir}${path.sep}`, '')
+    .replaceAll(/\b([pr])\d+\.gff3/g, '$1.gff3')
+const comparing = async (prediction, reference, options = {}) => {
+  const warned = []
+  try {
+    const found = await classify({
+      predictionFile: writeGff(`p${(written += 1)}.gff3`, prediction),
+      referenceFile: writeGff(`r${written}.gff3`, reference),
+      warn: message => warned.push(message),
+      ...options,
+    })
+    return [
+      ...found.rows.map(r => `${r.id} ${r.cls} ${r.genes.join('+')}`.trim()),
+      ...warned.map(unnumbered),
+    ]
+  } catch (/** @type {any} */ error) {
+    return unnumbered(error.message)
+  }
+}
+
+for (const [name, reference] of [
+  [
+    'NCBI types a non-coding transcript lnc_RNA',
+    geneOn('1', { transcript: 'lnc_RNA', type: 'gene_biotype=lncRNA' }),
+  ],
+  [
+    'Ensembl types its gene ncRNA_gene',
+    geneOn('1', { gene: 'ncRNA_gene', transcript: 'lnc_RNA', type: 'x=y' }),
+  ],
+  [
+    'and a pseudogene is one by its type',
+    geneOn('1', {
+      gene: 'pseudogene',
+      transcript: 'x_transcript',
+      type: 'x=y',
+    }),
+  ],
+]) {
+  check(name, await comparing(predictionOn('1'), reference), [
+    'g1.t1 novel-coding GENE',
+  ])
+}
+check(
+  'an miRNA reaches its gene by way of its primary transcript',
+  await comparing(predictionOn('1'), [
+    row('1', 'gene', 1000, 2200, 'ID=G;Name=MIR;gene_biotype=miRNA'),
+    row('1', 'primary_transcript', 1000, 2200, 'ID=P;Parent=G'),
+    row('1', 'miRNA', 1000, 2200, 'ID=M;Parent=P'),
+    ...blocks('1', 'exon', REF_EXONS, 'Parent=M'),
+  ]),
+  ['g1.t1 novel-coding MIR'],
+)
+
+const respelled =
+  'the prediction says chr1 and the reference 1. Give --aliases a table of the two spellings.'
+check(
+  'one contig by two spellings is refused',
+  await comparing(predictionOn('chr1'), geneOn('1')),
+  respelled,
+)
+check(
+  'even where another contig is spelled alike in both',
+  await comparing(
+    [...predictionOn('chr1'), ...predictionOn('KI270728.1', 'g2.t1')],
+    [...geneOn('1'), ...geneOn('KI270728.1')],
+  ),
+  respelled,
+)
+const refSeq = [predictionOn('chr1'), geneOn('NC_000001.11')]
+const strangers =
+  'the prediction and the reference share no contig name: chr1 against NC_000001.11. Give --aliases a table of the two spellings.'
+check(
+  'and so are annotations with no name in common',
+  [
+    await comparing(...refSeq),
+    await comparing(...refSeq, { assembly: ['chr1', 'chr2'] }),
+  ],
+  [strangers, strangers],
+)
+check(
+  'unless the genome has the contigs of both',
+  await comparing(
+    predictionOn('scaffold9'),
+    [...geneOn('chr1'), ...geneOn('HG1_PATCH')],
+    {
+      // the reference may annotate a patch the genome leaves out
+      assembly: ['chr1', 'scaffold9'],
+    },
+  ),
+  [
+    'g1.t1 novel-locus',
+    '1 of 1 models are on contigs the reference has nothing on (scaffold9), and read as novel loci',
+  ],
+)
+const aliases = readAliases('# ucsc\tensembl\nchr1\t1\nchr2\t2\nchrX\t1\n')
+check(
+  'and compared once a table says which is which',
+  await comparing(predictionOn('chr1'), geneOn('1'), { aliases }),
+  ['g1.t1 agrees GENE'],
+)
+check(
+  '--region takes either spelling',
+  await comparing(
+    [...predictionOn('chr1'), ...predictionOn('chr2', 'g2.t1')],
+    geneOn('1'),
+    { aliases, refNames: new Set(['1']) },
+  ),
+  ['g1.t1 agrees GENE'],
+)
+check(
+  'a contig the reference has no gene on is no mismatch',
+  await comparing(
+    [...predictionOn('chr1'), ...predictionOn('scaffold9', 'g2.t1')],
+    geneOn('chr1'),
+    { refNames: new Set(['scaffold9']) },
+  ),
+  [
+    'g2.t1 novel-locus',
+    '1 of 1 models are on contigs the reference has nothing on (scaffold9), and read as novel loci',
+  ],
+)
+check(
+  'a --region the prediction does not have is refused',
+  await comparing(predictionOn('chr1'), geneOn('chr1'), {
+    refNames: new Set(['22']),
+  }),
+  'p.gff3 has no gene model on --region 22. It names its contigs chr1.',
+)
+check(
+  'GTF is refused by name',
+  /^p.gff3 is GTF.*gffread/.test(
+    await comparing(
+      [row('1', 'transcript', 1000, 2200, 'transcript_id "t"; gene_id "g";')],
+      geneOn('1'),
+    ),
+  ),
+  true,
+)
+check(
+  'and so is a reference with no gene',
+  await comparing(predictionOn('1'), predictionOn('1')),
+  'r.gff3 has no gene feature',
+)
+check(
+  'which a slice of a remote one may truly be',
+  await comparing(predictionOn('1'), predictionOn('1'), {
+    sliceOf: ['1', '2'],
+    refNames: new Set(['1']),
+  }),
+  ['g1.t1 novel-locus', 'r.gff3 has no gene feature on 1'],
+)
+check(
+  'AUGUSTUS GTF, whose genes are a bare id, is refused as a reference',
+  /^r.gff3 is GTF/.test(
+    await comparing(predictionOn('1'), [
+      row('1', 'gene', 1000, 2200, 'g1'),
+      row('1', 'transcript', 1000, 2200, 'g1.t1'),
+      ...blocks('1', 'exon', REF_EXONS, 'transcript_id "g1.t1"; gene_id "g1";'),
+    ]),
+  ),
+  true,
+)
+check(
+  'and so are genes with nothing in them',
+  await comparing(predictionOn('1'), [row('1', 'gene', 1000, 2200, 'ID=G')]),
+  'r.gff3 has genes and no exon or CDS whose Parent leads to one, so there is nothing to compare with',
+)
+check(
+  'though a region may hold only such a gene',
+  await comparing(
+    predictionOn('s2'),
+    [...geneOn('s1'), row('s2', 'pseudogene', 1000, 2200, 'ID=P;Name=PS')],
+    { refNames: new Set(['s2']) },
+  ),
+  [
+    'g1.t1 novel-locus',
+    'r.gff3 has genes and no exon or CDS whose Parent leads to one on s2',
+  ],
+)
+check(
+  'a sense-intronic RNA is a transcript, whatever its name has in it',
+  await comparing(
+    predictionOn('1'),
+    geneOn('1', {
+      gene: 'ncRNA_gene',
+      transcript: 'sense_intronic_ncRNA',
+      type: 'x=y',
+    }),
+  ),
+  ['g1.t1 novel-coding GENE'],
+)
+check(
+  'a pseudogene in the prediction is no model',
+  await comparing(
+    [
+      ...predictionOn('1'),
+      row('1', 'pseudogene', 1000, 2200, 'ID=p1'),
+      ...blocks('1', 'exon', REF_EXONS, 'Parent=p1'),
+    ],
+    geneOn('1'),
+  ),
+  ['g1.t1 agrees GENE'],
+)
+check(
+  'a gene that holds its CDS itself is a model',
+  await comparing(
+    [
+      row('1', 'gene', 1000, 2200, 'ID=g7'),
+      ...blocks('1', 'CDS', REF_EXONS, 'Parent=g7'),
+    ],
+    geneOn('1'),
+  ),
+  ['g7 agrees GENE'],
+)
+check(
+  'per-chromosome runs joined into one file keep their models apart',
+  await comparing(
+    [...predictionOn('1'), ...predictionOn('2')],
+    [...geneOn('1'), ...geneOn('2')],
+    { refNames: new Set(['1']) },
+  ),
+  ['g1.t1@1 agrees GENE'],
+)
+check(
+  'a bare percent sign is text, and a sequence section is not read',
+  await comparing(
+    [
+      row('1', 'transcript', 1000, 2200, 'ID=g1.t1;Name=95% identity%2C'),
+      ...blocks('1', 'exon', REF_EXONS, 'Parent=g1.t1'),
+      '##FASTA',
+      '>1',
+      row('1', 'transcript', 1000, 2200, 'ID=g2.t1'),
+    ],
+    geneOn('1'),
+  ),
+  ['g1.t1 agrees GENE'],
+)
+
+// Longer than one chunk of the reader, so lines and a gzip block both end in the
+// middle of one.
+const long = path.join(strandDir, 'long.gff3.gz')
+fs.writeFileSync(
+  long,
+  zlib.gzipSync(
+    Array.from({ length: 40_000 }, (_, i) =>
+      row('1', 'exon', i + 1, i + 2, `Parent=é${i};Note=${'x'.repeat(i % 60)}`),
+    ).join('\r\n'),
+  ),
+)
+const { features: read } = await readGff(long)
+check(
+  'a file read in chunks comes out whole',
+  [read.length, read.every((f, i) => f.attrs.Parent[0] === `é${i}`)],
+  [40_000, true],
+)
+
+// ---- a build into a directory that holds an earlier one ------------------
+
+const rebuilt = path.join(strandDir, 'data')
+const tabixRows = (file, region) =>
+  execFileSync('tabix', [path.join(rebuilt, file), region], {
+    encoding: 'utf8',
+  })
+    .split('\n')
+    .filter(Boolean).length
+prepareGff(writeGff('one.gff3', predictionOn('ctgA')), rebuilt, 'prediction')
+prepareGff(writeGff('two.gff3', predictionOn('ctgB')), rebuilt, 'prediction')
+check(
+  'a rebuild indexes the new prediction',
+  [
+    tabixRows('prediction.gff.gz', 'ctgB'),
+    tabixRows('prediction.gff.gz', 'ctgA'),
+  ],
+  [4, 0],
+)
+const plainGz = path.join(strandDir, 'maker.gff3.gz')
+fs.writeFileSync(
+  plainGz,
+  zlib.gzipSync(
+    [
+      '##gff-version 3',
+      ...predictionOn('ctgC').toReversed(),
+      '##FASTA',
+      '>ctgC',
+      'ACGT',
+      '',
+    ].join('\n'),
+  ),
+)
+prepareGff(plainGz, rebuilt, 'prediction')
+check(
+  'gzip that is not bgzip, unsorted and with its sequence, is made indexable',
+  tabixRows('prediction.gff.gz', 'ctgC'),
+  4,
+)
+const fastaGz = path.join(strandDir, 'g.fa.gz')
+fs.writeFileSync(fastaGz, zlib.gzipSync('>ctgC\nACGTACGT\n'))
+prepareFasta(fastaGz, rebuilt, 'g')
+check(
+  'and so is a FASTA',
+  execFileSync(
+    'samtools',
+    ['faidx', path.join(rebuilt, 'g.fa.gz'), 'ctgC:2-4'],
+    {
+      encoding: 'utf8',
+    },
+  ),
+  '>ctgC:2-4\nCGT\n',
+)
+
+// what an earlier build left in place is an input like any other
+const inPlace = path.join(rebuilt, 'g.fa.gz')
+fs.copyFileSync(fastaGz, inPlace)
+prepareFasta(inPlace, rebuilt, 'g')
+check(
+  'a FASTA already where the build writes it survives',
+  execFileSync('bgzip', ['-dc', inPlace], { encoding: 'utf8' }),
+  '>ctgC\nACGTACGT\n',
+)
+const cutShort = path.join(strandDir, 'cut.fa.gz')
+fs.writeFileSync(cutShort, fs.readFileSync(fastaGz).subarray(0, 25))
+check(
+  'a truncated one stops the build and leaves the last one',
+  (() => {
+    try {
+      prepareFasta(cutShort, rebuilt, 'g')
+      return 'accepted'
+    } catch (/** @type {any} */ error) {
+      return [
+        /unexpected end of file/.test(error.message),
+        execFileSync('bgzip', ['-dc', inPlace], { encoding: 'utf8' }).length,
+        fs.readdirSync(rebuilt).filter(f => /part|plain|ready/.test(f)),
+      ]
+    }
+  })(),
+  [true, 15, []],
+)
+const latin1 = path.join(strandDir, 'latin1.gff3')
+fs.writeFileSync(
+  latin1,
+  `##gff-version 3\n\n${predictionOn('ctgD').join('\n')};Note=caf\u00e9\n`,
+  'latin1',
+)
+prepareGff(latin1, rebuilt, 'prediction')
+check(
+  'a Latin-1 name and a blank line lose no feature',
+  tabixRows('prediction.gff.gz', 'ctgD'),
+  4,
+)
+
+// STAR names every sample's alignments the same
+const bamOf = (sample, reads) => {
+  const dir = path.join(strandDir, sample)
+  fs.mkdirSync(dir)
+  const file = path.join(dir, 'Aligned.sortedByCoord.out.bam')
+  execFileSync('samtools', ['view', '-b', '-o', file, '-'], {
+    input: [
+      '@HD\tVN:1.6\tSO:coordinate',
+      '@SQ\tSN:ctgC\tLN:9000',
+      ...Array.from(
+        { length: reads },
+        (_, i) => `r${i}\t0\tctgC\t1500\t60\t4M\t*\t0\t0\tACGT\tIIII`,
+      ),
+      '',
+    ].join('\n'),
+  })
+  return file
+}
+const bams = prepareBams([bamOf('brain', 2), bamOf('liver', 5)], rebuilt)
+check('two samples of one file name stay two files', bams, [
+  'Aligned.sortedByCoord.out.bam',
+  '2-Aligned.sortedByCoord.out.bam',
+])
+check(
+  'and each is counted for itself',
+  evidenceTable({
+    id: 'e',
+    repro: '',
+    candidates: [{ id: 'g1.t1', genes: [], refName: 'ctgC' }],
+    loci: ['ctgC:1-9000'],
+    bams: bams.map(f => path.join(rebuilt, f)),
+    names: [],
+  }).rows.map(r => [r.values.rnaseq_1, r.values.rnaseq_2]),
+  [[2, 5]],
+)
+// git-annex and DVC keep a file under its digest, with a link by its name
+const store = path.join(strandDir, 'store')
+fs.mkdirSync(store)
+fs.renameSync(bamOf('kidney', 3), path.join(store, 'sha256-abc'))
+const linked = path.join(strandDir, 'kidney', 'reads.bam')
+fs.symlinkSync(path.join(store, 'sha256-abc'), linked)
+execFileSync('samtools', ['index', linked, `${linked}.bai`])
+check('a link is copied under its own name', prepareBams([linked], rebuilt), [
+  'reads.bam',
+])
+check(
+  'with the index beside it',
+  execFileSync(
+    'samtools',
+    ['view', '-c', path.join(rebuilt, 'reads.bam'), 'ctgC:1-9000'],
+    { encoding: 'utf8' },
+  ).trim(),
+  '3',
+)
+
+const left = path.join(rebuilt, bams[0])
+check(
+  'a copy from an earlier build is not written over before it is read',
+  prepareBams([bamOf('spleen', 7), left], rebuilt),
+  ['2-Aligned.sortedByCoord.out.bam', 'Aligned.sortedByCoord.out.bam'],
+)
+check(
+  'and still holds its reads',
+  execFileSync('samtools', ['view', '-c', left], { encoding: 'utf8' }).trim(),
+  '2',
 )
 fs.rmSync(strandDir, { recursive: true, force: true })
 
@@ -465,7 +910,7 @@ check(
     predictionRef: 'prediction.gff.gz',
     referenceRef: null,
     rnaRefs: ['brain.bam'],
-  }).tracks.find(t => t.type === 'AlignmentsTrack').displays[0],
+  }).tracks.find(t => t.type === 'AlignmentsTrack')?.displays[0],
   {
     type: 'LinearAlignmentsDisplay',
     displayId: 'rnaseq_1-LinearAlignmentsDisplay',
@@ -619,7 +1064,7 @@ check(
     try {
       trackFromHub(hubConfig, 'nope')
       return 'no error'
-    } catch (e) {
+    } catch (/** @type {any} */ e) {
       return e.message
     }
   })(),
@@ -682,7 +1127,7 @@ check(
 // track that fetches a 404 and draws nothing.
 check(
   'a CSI-indexed reference says so',
-  fromHub.tracks.find(t => t.trackId === 'reference_annotation').adapter,
+  fromHub.tracks.find(t => t.trackId === 'reference_annotation')?.adapter,
   {
     type: 'Gff3TabixAdapter',
     uri: 'https://jbrowse.org/ucsc/hg38/gencode.v49.annotation.sorted.gff3.gz',
@@ -691,7 +1136,7 @@ check(
 )
 check(
   'and a tbi-indexed one stays the short spelling',
-  fromHub.tracks.find(t => t.trackId === 'prediction').adapter,
+  fromHub.tracks.find(t => t.trackId === 'prediction')?.adapter,
   { type: 'Gff3TabixAdapter', uri: 'data/prediction.gff.gz' },
 )
 
@@ -851,7 +1296,7 @@ const refusal = text => {
   try {
     readQuestion(text)
     return 'accepted'
-  } catch (e) {
+  } catch (/** @type {any} */ e) {
     return e.message
   }
 }

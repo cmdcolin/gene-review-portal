@@ -51,6 +51,7 @@ function exonsFor(start, count, exonLen = 300, intronLen = 900) {
   return out
 }
 
+/** @param {Record<string, any>} gene */
 function gffGene({
   rows,
   contig,

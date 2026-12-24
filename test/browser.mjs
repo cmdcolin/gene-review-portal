@@ -134,7 +134,7 @@ await check(
     page.evaluate(() =>
       [...document.querySelectorAll('link[href],script[src],img[src]')]
         .map(e => e.getAttribute('href') ?? e.getAttribute('src'))
-        .filter(u => /^(https?:)?\/\//.test(u)),
+        .filter(u => /^(https?:)?\/\//.test(/** @type {string} */ (u))),
     ),
   [],
 )
@@ -246,10 +246,10 @@ async function typeSearch(query) {
   await page.$eval(
     '#q',
     (el, v) => {
-      Object.getOwnPropertyDescriptor(
-        HTMLInputElement.prototype,
-        'value',
-      ).set.call(el, v)
+      const value = /** @type {{ set: (this: Element, v: string) => void }} */ (
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')
+      )
+      value.set.call(el, v)
       el.dispatchEvent(new Event('input', { bubbles: true }))
     },
     query,
@@ -285,7 +285,7 @@ await check(
 await page.keyboard.press('/')
 await check(
   '/ focuses the search box',
-  () => page.evaluate(() => document.activeElement.id),
+  () => page.evaluate(() => /** @type {Element} */ (document.activeElement).id),
   'q',
 )
 await page.keyboard.type('1')
@@ -297,7 +297,7 @@ await check(
 await page.keyboard.press('Escape')
 await check(
   'Escape leaves the box',
-  () => page.evaluate(() => document.activeElement.id),
+  () => page.evaluate(() => /** @type {Element} */ (document.activeElement).id),
   '',
 )
 await typeSearch('')
@@ -316,8 +316,12 @@ await check('and the button puts it away', keysShown, false)
 const stored = () =>
   page.evaluate(() =>
     JSON.parse(
-      localStorage.getItem(
-        Object.keys(localStorage).find(k => k.startsWith('gene-review:')),
+      /** @type {string} */ (
+        localStorage.getItem(
+          /** @type {string} */ (
+            Object.keys(localStorage).find(k => k.startsWith('gene-review:'))
+          ),
+        )
       ),
     ),
   )
@@ -343,10 +347,12 @@ await check(
 // still in storage. Counting them reads as more judged than there are cards.
 await page.evaluate(() => {
   const k = Object.keys(localStorage).find(x => x.startsWith('gene-review:'))
-  const s = JSON.parse(localStorage.getItem(k))
+  const s = JSON.parse(
+    /** @type {string} */ (localStorage.getItem(/** @type {string} */ (k))),
+  )
   s.verdicts['a-model-this-build-does-not-carry'] = 'keep'
   s.verdicts['nor-this-one'] = 'reject'
-  localStorage.setItem(k, JSON.stringify(s))
+  localStorage.setItem(/** @type {string} */ (k), JSON.stringify(s))
 })
 await page.reload({ waitUntil: 'load' })
 await check(
@@ -358,7 +364,10 @@ await check(
   'and the bar stops at its own end',
   () =>
     page.$$eval('.bar span', els =>
-      els.reduce((a, e) => a + Number.parseFloat(e.style.width || 0), 0),
+      /** @type {HTMLElement[]} */ (els).reduce(
+        (a, e) => a + Number.parseFloat(e.style.width || '0'),
+        0,
+      ),
     ),
   60,
 )
@@ -382,12 +391,16 @@ await page.evaluate(t => {
   dt.items.add(
     new File([t], 'decisions.tsv', { type: 'text/tab-separated-values' }),
   )
-  const input = document.getElementById('importfile')
+  const input = /** @type {HTMLInputElement} */ (
+    document.getElementById('importfile')
+  )
   input.files = dt.files
   input.dispatchEvent(new Event('change', { bubbles: true }))
 }, tsv)
 await page.waitForFunction(
-  () => document.getElementById('msg').textContent !== '',
+  () =>
+    /** @type {HTMLElement} */ (document.getElementById('msg')).textContent !==
+    '',
   { timeout: 5000 },
 )
 await check(
@@ -455,7 +468,7 @@ await check('tabbing into a card moves the cursor to it', current, ids[2])
 // A key answers the card under the cursor, which the mouse may have scrolled
 // off the screen since.
 await page.evaluate(() => {
-  document.activeElement.blur()
+  ;/** @type {HTMLElement} */ (document.activeElement).blur()
   document.body.style.paddingBottom = '3000px'
 })
 await page.keyboard.press('k')

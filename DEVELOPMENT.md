@@ -4,8 +4,14 @@
 pnpm install
 pnpm test
 pnpm lint
+pnpm typecheck
 pnpm format
 ```
+
+CI runs these on every push.
+
+`lib/saved.mjs` and `lib/errors.mjs` are the same files in
+variant-review-portal: change both.
 
 ## Test
 

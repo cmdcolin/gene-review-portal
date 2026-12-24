@@ -9,5 +9,8 @@
   loses them: see [Without a server](evidence-and-apollo.md#without-a-server).
 - **A card's Apollo link carries its model in the URL.** A 58-part Tiberius
   model makes a 1,632-byte link. Nothing caps or warns about a much larger one.
-- **The classifier reads each annotation into memory whole.** `--region` keeps
-  that bounded; a whole-genome run without one has not been measured.
+- **A whole genome takes memory.** Tiberius against all of GENCODE v49, without
+  `--region`, peaks at 3 GB. If Node runs out,
+  `NODE_OPTIONS=--max-old-space-size=8192` allows it more.
+- **GFF3 only.** A GTF is refused: `gffread in.gtf -o out.gff3 --keep-genes`
+  converts one.

@@ -22,6 +22,7 @@
     "bin",
     "lib"
   ],
+  "packageManager": "pnpm@11.15.1",
   "engines": {
     "node": ">=23.6"
   },
@@ -29,7 +30,8 @@
     "test": "node test/run.mjs",
     "lint": "oxlint",
     "format": "oxfmt",
-    "format:check": "oxfmt --check"
+    "format:check": "oxfmt --check",
+    "typecheck": "tsrs --noEmit"
   },
   "dependencies": {
     "@jbrowse/capture": "5.0.0-beta.8",

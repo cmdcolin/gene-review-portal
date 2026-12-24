@@ -87,7 +87,9 @@ const save = async (page, name) => {
     localStorage.clear()
   })
   await page.reload({ waitUntil: 'load' })
-  const ids = await page.$$eval('.card', els => els.map(e => e.dataset.id))
+  const ids = await page.$$eval('.card', els =>
+    els.map((/** @type {any} */ e) => e.dataset.id),
+  )
   // a queue mid-review says more than an untouched one: one card judged, the
   // progress bar carrying it, the cursor moved on. The key handlers only exist
   // once React has hydrated, and a press before that lands on nothing and is

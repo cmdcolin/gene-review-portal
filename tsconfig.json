@@ -7,6 +7,8 @@
     "types": ["node"],
     "jsx": "react-jsx",
     "allowJs": true,
+    "checkJs": true,
+    "noImplicitAny": false,
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true

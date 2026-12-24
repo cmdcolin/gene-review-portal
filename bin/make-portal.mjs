@@ -20,6 +20,8 @@ import {
   sessionFor,
 } from '../lib/capture.mjs'
 import { classify, CLASSES, conflictBed } from '../lib/classify.mjs'
+import { messageOf, reportErrors } from '../lib/errors.mjs'
+import { readAliases } from '../lib/gff.mjs'
 import {
   classTable,
   evidenceTable,
@@ -37,7 +39,7 @@ import {
   isUrl,
   portalIdOf,
   listHubs,
-  prepareBam,
+  prepareBams,
   prepareBed,
   prepareFasta,
   prepareGff,
@@ -45,6 +47,8 @@ import {
   usesCsi,
 } from '../lib/prepare.mjs'
 import { serveStatic } from '../lib/serve.mjs'
+
+reportErrors('gene-review-portal')
 
 const DEFAULT_INSTANCE = 'https://jbrowse.org/code/jb2/latest/'
 // release.yml publishes code/jb2/latest, push.yml publishes code/jb2/<ref>, so
@@ -164,8 +168,8 @@ OPTIONAL
 EXAMPLE
   node bin/make-portal.mjs \\
     --prediction tiberius.gff3 --reference gencode.gff3 --fasta genome.fa \\
-    --rnaseq rnaseq.bam --assembly hg38 --region chr22 \\
-    --with-app --out ./portal
+    --rnaseq rnaseq.bam --rnaseq-height 170 --height 920 \\
+    --assembly hg38 --region chr22 --with-app --out ./portal
 `)
 }
 
@@ -230,13 +234,20 @@ function parseArgs(argv) {
     capture: true,
   }
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]
+    // `--max=5` is `--max 5`, and the way to give a value that starts with --
+    const joined = /^(--[\w-]+)=(.*)$/s.exec(argv[i])
+    const a = joined ? joined[1] : argv[i]
     const value = () => {
-      const v = argv[++i]
-      if (v === undefined) {
-        throw new Error(`${a} takes a value and got nothing`)
+      const v = joined ? joined[2] : argv[++i]
+      if (!v || (!joined && v.startsWith('--'))) {
+        throw new Error(
+          v ? `${a} takes a value and got ${v}` : `${a} takes a value`,
+        )
       }
       return v
+    }
+    if (SWITCHES[a] && joined) {
+      throw new Error(`${a} takes no value and got ${joined[2]}`)
     }
     if (SWITCHES[a]) {
       const [key, val] = SWITCHES[a]
@@ -250,8 +261,11 @@ function parseArgs(argv) {
       // leaving a portal with no cards and no complaint about why
       const v = value()
       const n = Number(v)
-      if (!Number.isFinite(n)) {
-        throw new Error(`${a} takes a number and got ${v}`)
+      if (!Number.isFinite(n) || n <= 0) {
+        throw new Error(`${a} takes a number above zero and got ${v}`)
+      }
+      if (a === '--max' && !Number.isInteger(n)) {
+        throw new Error(`--max takes a whole number and got ${v}`)
       }
       o[NUMERIC[a]] = n
     } else {
@@ -261,10 +275,11 @@ function parseArgs(argv) {
   return { ...o, withApp: Boolean(o.withApp ?? o.appDir ?? o.appBranch) }
 }
 
+/** @type {{ region: string[], hub?: string, assemblyFrom?: string, [option: string]: any }} */
 let opts
 try {
   opts = parseArgs(process.argv.slice(2))
-} catch (e) {
+} catch (/** @type {any} */ e) {
   console.error(e.message)
   process.exit(1)
 }
@@ -292,7 +307,7 @@ try {
   asked = opts.question
     ? readQuestion(fs.readFileSync(opts.question, 'utf8'))
     : { question: QUESTION, choices: VERDICTS }
-} catch (e) {
+} catch (/** @type {any} */ e) {
   console.error(`--question ${opts.question}: ${e.message}`)
   process.exit(1)
 }
@@ -353,6 +368,7 @@ const dataDir = path.join(out, 'data')
 const imgDir = path.join(out, 'img')
 const hub = fromHub ? await fetchHubConfig(opts) : null
 const hubAssembly = hub?.assemblies[0] ?? null
+/** @type {object | null} */
 let referenceAdapter = null
 if (opts.referenceTrack) {
   const track = trackFromHub(hub, opts.referenceTrack)
@@ -376,7 +392,12 @@ function copyAlongside(input, dir) {
 }
 
 console.log(`→ ${out}`)
-checkTools()
+checkTools({
+  jbrowse:
+    opts.withApp &&
+    !opts.appDir &&
+    !fs.existsSync(path.join(out, 'jbrowse', 'index.html')),
+})
 fs.mkdirSync(dataDir, { recursive: true })
 
 console.log('preparing data')
@@ -387,7 +408,7 @@ const predictionRef = prepareGff(opts.prediction, dataDir, 'prediction')
 const referenceRef = opts.reference
   ? prepareGff(opts.reference, dataDir, 'reference')
   : null
-const rnaRefs = opts.rnaseq.map(b => prepareBam(b, dataDir))
+const rnaRefs = prepareBams(opts.rnaseq, dataDir)
 
 const aliasesRef = opts.aliases
   ? isUrl(opts.aliases)
@@ -403,9 +424,10 @@ const refNames = opts.region.length ? new Set(opts.region) : null
 
 // The config can name a remote GFF directly, but the classifier has to read
 // one. Pull down just the regions asked for rather than the whole annotation.
+/** @returns {{ file: string, contigs?: string[] }} */
 function readable(input, name) {
   if (!isUrl(input)) {
-    return input
+    return { file: input }
   }
   if (!opts.region.length) {
     console.error(
@@ -413,27 +435,106 @@ function readable(input, name) {
     )
     process.exit(1)
   }
-  const local = path.join(scratch, `${name}.gff`)
+  const file = path.join(scratch, `${name}.gff`)
+  const wanted = new Set(opts.region.map(contigOf))
   console.log(`  fetching ${opts.region.join(', ')} from ${input}`)
-  // in one order, since the portal's id is of what is fetched
-  return fetchRegions(input, opts.region.toSorted(), local)
+  const { contigs, fetched } = fetchRegions(
+    input,
+    contig => wanted.has(contigOf(contig)),
+    file,
+  )
+  if (name === 'prediction' && !fetched.length) {
+    throw new Error(
+      `--region ${opts.region.join(', ')} is no contig of ${input}, which has ${contigs.slice(0, 5).join(', ')}`,
+    )
+  }
+  return { file, contigs }
 }
 
+async function textAt(source) {
+  if (!isUrl(source)) {
+    return fs.readFileSync(source, 'utf8')
+  }
+  const res = await fetch(source)
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`)
+  }
+  return res.text()
+}
+
+// The classifier puts both annotations under one spelling of a contig, from the
+// table the build was given or the one its hub publishes.
+async function aliasTable() {
+  const hubs = hubAssembly?.refNameAliases?.adapter
+  // a hub may publish an NCBI sequence report instead, which is no such table
+  const source =
+    opts.aliases ??
+    (hubs?.type === 'RefNameAliasAdapter' ? hubs.uri : undefined)
+  try {
+    return source ? readAliases(await textAt(source)) : new Map()
+  } catch (/** @type {any} */ e) {
+    const message = `the aliases at ${source}: ${messageOf(e)}`
+    if (opts.aliases) {
+      throw new Error(message, { cause: e })
+    }
+    // a hub may name a table it does not have, and most builds need none
+    console.warn(`  warning: ${message}`)
+    return new Map()
+  }
+}
+
+// A `.fai` and a `chrom.sizes` both lead with the name. They only settle whether
+// a reference that shares no contig with the prediction is of this genome, so a
+// source that does not answer leaves that open.
+async function assemblyContigs() {
+  const source = hubAssembly
+    ? hubAssembly.sequence?.adapter?.chromSizes
+    : fastaRef && isUrl(fastaRef)
+      ? `${fastaRef}.fai`
+      : path.join(dataDir, `${fastaRef}.fai`)
+  try {
+    return source
+      ? (await textAt(source))
+          .split('\n')
+          .map(line => line.split('\t', 1)[0])
+          .filter(Boolean)
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const aliases = opts.reference ? await aliasTable() : new Map()
+const contigOf = name => aliases.get(name) ?? name
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'make-portal-'))
+process.on('exit', () => {
+  fs.rmSync(scratch, { recursive: true, force: true })
+})
 // with no reference nothing reads a remote prediction, and no card needs an id
 const predictionFile =
   opts.reference || !isUrl(opts.prediction)
-    ? readable(opts.prediction, 'prediction')
+    ? readable(opts.prediction, 'prediction').file
     : undefined
 const portalId = portalIdOf(assembly, opts.prediction, predictionFile)
+async function compared() {
+  const reference = readable(opts.reference, 'reference')
+  return classify({
+    predictionFile: /** @type {string} */ (predictionFile),
+    referenceFile: reference.file,
+    predictionName: opts.prediction,
+    referenceName: opts.reference,
+    refNames,
+    aliases,
+    assembly: await assemblyContigs(),
+    sliceOf: reference.contigs,
+    warn: message => {
+      console.warn(`  warning: ${message}`)
+    },
+  })
+}
 const { rows, tally, total } = opts.reference
-  ? classify({
-      predictionFile,
-      referenceFile: readable(opts.reference, 'reference'),
-      refNames,
-    })
+  ? await compared()
   : { rows: [], tally: {}, total: 0 }
-fs.rmSync(scratch, { recursive: true, force: true })
 
 // The config is written after the classifier because one of its tracks is the
 // classifier's own output.
@@ -678,7 +779,8 @@ if (opts.measurement && rows.length) {
         repro,
         candidates,
         loci: candidates.map(c => sessionFor(c, [], assembly).loc),
-        bams: opts.rnaseq,
+        // the copies: indexed, and at a path that holds from any directory
+        bams: rnaRefs.map(f => (isUrl(f) ? f : path.join(dataDir, f))),
         names: opts.rnaseqName,
       }),
     )
@@ -700,14 +802,15 @@ const data = {
   ]
     .filter(Boolean)
     .join(' · '),
-  lede:
-    `The prediction has <strong>${total}</strong> gene models here. ` +
-    `<strong>${agrees}</strong> share splice junctions with a reference gene and need no attention. ` +
-    `The other <strong>${flagged}</strong> disagree in one of four ways. ${
-      cards.length < flagged
-        ? `The ${opts.max} with the most exons in each class are below, `
-        : 'All of them are below, '
-    }with the evidence staged the same way every time.`,
+  lede: !opts.reference
+    ? 'No reference annotation was given, so no model was compared and there is nothing to review. Rebuild with <code>--reference</code>.'
+    : `The prediction has <strong>${total}</strong> gene models here. ` +
+      `<strong>${agrees}</strong> share splice junctions with a reference gene and need no attention. ` +
+      `The other <strong>${flagged}</strong> disagree in one of four ways. ${
+        cards.length < flagged
+          ? `The ${opts.max} with the most exons in each class are below, `
+          : 'All of them are below, '
+      }with the evidence staged the same way every time.`,
   footer:
     `<div><b>How this page was built.</b> Every picture is a JBrowse view captured headlessly ` +
     `at that locus, and every <b>Open in JBrowse</b> link reopens the same view live. The candidate ` +

@@ -12,6 +12,7 @@ import {
   SCROLL_MS,
   sharePlace,
   useSaved,
+  useStable,
 } from './saved.mjs'
 
 const num = n => Math.abs(n).toLocaleString()
@@ -199,7 +200,9 @@ function earlierAnswers({ earlierId, cards }, choices) {
   }
 }
 
-const Detail = React.memo(function Detail({ conflicts }) {
+const Detail = React.memo(function Detail(
+  /** @type {Record<string, any>} */ { conflicts },
+) {
   if (!conflicts?.length) {
     return null
   }
@@ -220,17 +223,19 @@ const Detail = React.memo(function Detail({ conflicts }) {
   )
 })
 
-const Card = React.memo(function Card({
-  card,
-  meta,
-  question,
-  choices,
-  verdict,
-  current,
-  onVerdict,
-  onPick,
-  bind,
-}) {
+const Card = React.memo(function Card(
+  /** @type {Record<string, any>} */ {
+    card,
+    meta,
+    question,
+    choices,
+    verdict,
+    current,
+    onVerdict,
+    onPick,
+    bind,
+  },
+) {
   const genes = card.genes?.length
     ? card.genes.join(' + ')
     : 'no reference gene here'
@@ -243,7 +248,8 @@ const Card = React.memo(function Card({
       data-verdict={verdict}
       data-current={current ? 'true' : undefined}
       onClick={e => {
-        if (!e.target.closest('a') && !e.target.closest('.verdicts button')) {
+        const target = /** @type {Element} */ (e.target)
+        if (!target.closest('a') && !target.closest('.verdicts button')) {
           onPick(card.id)
         }
       }}
@@ -353,10 +359,15 @@ export function App({ data }) {
   const wantScroll = useRef(false)
   const scrolledAt = useRef(-Infinity)
   const tabbing = useRef(false)
-  const headerEl = useRef(null)
-  const fileInput = useRef(null)
-  const searchInput = useRef(null)
-  const msgTimer = useRef(undefined)
+  // the header is mounted before any effect or key handler reads it
+  const headerEl = useRef(
+    /** @type {HTMLElement} */ (/** @type {unknown} */ (null)),
+  )
+  const fileInput = useRef(/** @type {HTMLInputElement | null} */ (null))
+  const searchInput = useRef(/** @type {HTMLInputElement | null} */ (null))
+  const msgTimer = useRef(
+    /** @type {ReturnType<typeof setTimeout> | undefined} */ (undefined),
+  )
 
   const state = useMemo(
     () => ({ verdicts, exported, keys: keysOpen, earlierSeen }),
@@ -418,24 +429,21 @@ export function App({ data }) {
     reveal(cursor)
   }, [cursor, reveal])
 
-  const setVerdict = useCallback(
-    (id, val) => {
-      const next = mergeEdits(verdicts, { [id]: val })
+  const setVerdict = useStable((id, val) => {
+    const next = mergeEdits(verdicts, { [id]: val })
 
-      // Under a verdict filter the card just judged leaves the list. The cursor
-      // steps to the one closing over it — not out of the page with the card,
-      // and not back to the top of a queue the reviewer is deep into.
-      const card = data.cards.find(c => c.id === id)
-      if (card && !matches(card, { cls, verdictFilter, q, verdicts: next })) {
-        const i = visible.findIndex(c => c.id === id)
-        const successor =
-          i === -1 ? null : (visible[i + 1] ?? visible[i - 1] ?? null)
-        setCursor(successor?.id ?? null)
-      }
-      setVerdicts(prev => mergeEdits(prev, { [id]: val }))
-    },
-    [verdicts, data.cards, cls, verdictFilter, q, visible],
-  )
+    // Under a verdict filter the card just judged leaves the list. The cursor
+    // steps to the one closing over it — not out of the page with the card,
+    // and not back to the top of a queue the reviewer is deep into.
+    const card = data.cards.find(c => c.id === id)
+    if (card && !matches(card, { cls, verdictFilter, q, verdicts: next })) {
+      const i = visible.findIndex(c => c.id === id)
+      const successor =
+        i === -1 ? null : (visible[i + 1] ?? visible[i - 1] ?? null)
+      setCursor(successor?.id ?? null)
+    }
+    setVerdicts(prev => mergeEdits(prev, { [id]: val }))
+  })
 
   const toggleKeys = useCallback(() => {
     setKeysOpen(open => !open)
@@ -477,6 +485,7 @@ export function App({ data }) {
         return
       }
       tabbing.current = e.key === 'Tab'
+      /** @type {any} */
       const t = e.target
       if (t && /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName)) {
         if (e.key === 'Escape') {

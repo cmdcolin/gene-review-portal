@@ -19,7 +19,7 @@ gene-review-portal \
   --prediction tiberius.gff3 \
   --reference gencode.v49.gff3 \
   --fasta GRCh38.fa \
-  --rnaseq rnaseq.bam \
+  --rnaseq rnaseq.bam --rnaseq-height 170 --height 920 \
   --assembly hg38 --region chr22 \
   --with-app --out ./portal
 
