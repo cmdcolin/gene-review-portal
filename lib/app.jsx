@@ -4,6 +4,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { CLEAR_KEY, QUESTION, VERDICTS } from './answers.mjs'
+import {
+  countReplaced,
+  inView,
+  offeredOnly,
+  parseSaved,
+  SCROLL_MS,
+  sharePlace,
+  useSaved,
+} from './saved.mjs'
 
 const num = n => Math.abs(n).toLocaleString()
 
@@ -137,40 +146,57 @@ export function toTsv(cards, verdicts) {
 // The other half of Export: verdicts live in one browser's localStorage, so
 // without this a cleared site setting, a second reviewer or a second machine
 // starts the queue from nothing.
+//
+// Export writes every card, so an `unreviewed` row says only that its reviewer
+// had no answer: it is no instruction to clear the one here.
 export function fromTsv(text, cards, choices) {
   const rows = text.split(/\r?\n/).filter(l => l.trim())
   const head = (rows.shift() ?? '').split('\t')
-  const idAt = head.indexOf('model_id')
-  const vAt = head.indexOf('verdict')
-  if (idAt === -1 || vAt === -1) {
+  if (!head.includes('model_id') || !head.includes('verdict')) {
     return { error: 'That file has no model_id and verdict columns.' }
   }
-  const known = new Set(cards.map(c => c.id))
+  const byId = new Map(cards.map(c => [c.id, c]))
   const allowed = new Set(choices.map(b => b.v))
   const changes = {}
   let applied = 0
   let unknown = 0
+  let unoffered = 0
   for (const line of rows) {
     const f = line.split('\t')
-    const id = f[idAt]
-    const v = f[vAt]
-    if (!id) {
+    const at = column => f[head.indexOf(column)] ?? ''
+    const verdict = at('verdict')
+    if (!at('model_id') || !verdict || verdict === 'unreviewed') {
       continue
     }
-    if (v === 'unreviewed' || v === '') {
-      changes[id] = null
-    } else if (allowed.has(v)) {
-      changes[id] = v
-    } else {
-      continue
-    }
-    if (known.has(id)) {
+    const card = byId.get(at('model_id'))
+    // a gene finder numbers its models afresh each run: `g1.t1` somewhere else
+    // is another model, and one with no card here cannot be told from it
+    if (!card || !sharePlace([at('locus')], [card.loc])) {
+      unknown++
+    } else if (allowed.has(verdict)) {
+      changes[card.id] = verdict
       applied++
     } else {
-      unknown++
+      unoffered++
     }
   }
-  return { changes, applied, unknown }
+  return { changes, applied, unknown, unoffered }
+}
+
+/**
+ * The answers stored under a portal's id from before it told one run of a gene
+ * finder from the next. Only the reviewer knows whether they are of this run.
+ */
+function earlierAnswers({ earlierId, cards }, choices) {
+  try {
+    const saved = parseSaved(localStorage.getItem(storageKey(earlierId)))
+    const verdicts = offeredOnly(saved?.verdicts, choices)
+    return Object.fromEntries(
+      cards.flatMap(({ id }) => (verdicts[id] ? [[id, verdicts[id]]] : [])),
+    )
+  } catch {
+    return {}
+  }
 }
 
 const Detail = React.memo(function Detail({ conflicts }) {
@@ -312,10 +338,11 @@ export function App({ data }) {
   // Verdicts start empty on both sides of hydration and arrive from
   // localStorage on mount — the server has no way to know them, and rendering
   // a guess is a mismatch.
-  const [ready, setReady] = useState(false)
   const [verdicts, setVerdicts] = useState({})
   const [exported, setExported] = useState({})
   const [keysOpen, setKeysOpen] = useState(false)
+  const [earlier, setEarlier] = useState({})
+  const [earlierSeen, setEarlierSeen] = useState(false)
   const [cls, setCls] = useState('all')
   const [verdictFilter, setVerdictFilter] = useState('all')
   const [q, setQ] = useState('')
@@ -324,44 +351,31 @@ export function App({ data }) {
 
   const nodes = useRef(new Map())
   const wantScroll = useRef(false)
+  const scrolledAt = useRef(-Infinity)
+  const tabbing = useRef(false)
+  const headerEl = useRef(null)
   const fileInput = useRef(null)
   const searchInput = useRef(null)
   const msgTimer = useRef(undefined)
 
-  useEffect(() => {
-    try {
-      const saved = JSON.parse(
-        localStorage.getItem(storageKey(data.portalId)) ?? '{}',
-      )
-      const offered = new Set(choices.map(b => b.v))
-      setVerdicts(
-        Object.fromEntries(
-          Object.entries(saved.verdicts ?? {}).filter(([, v]) =>
-            offered.has(v),
-          ),
-        ),
-      )
-      setExported(saved.exported ?? {})
+  const state = useMemo(
+    () => ({ verdicts, exported, keys: keysOpen, earlierSeen }),
+    [verdicts, exported, keysOpen, earlierSeen],
+  )
+  const { failed } = useSaved({
+    key: storageKey(data.portalId),
+    state,
+    read: saved => ({
+      verdicts: offeredOnly(saved.verdicts, choices),
+      exported: saved.exported ?? {},
+    }),
+    answers: { verdicts: setVerdicts, exported: setExported },
+    onLoad: saved => {
       setKeysOpen(!!saved.keys)
-    } catch {
-      /* private window, or site data blocked */
-    }
-    setReady(true)
-  }, [data.portalId, choices])
-
-  useEffect(() => {
-    if (!ready) {
-      return
-    }
-    try {
-      localStorage.setItem(
-        storageKey(data.portalId),
-        JSON.stringify({ verdicts, exported, keys: keysOpen }),
-      )
-    } catch {
-      /* nothing to do; the page still works for this session */
-    }
-  }, [ready, data.portalId, verdicts, exported, keysOpen])
+      setEarlierSeen(!!saved.earlierSeen)
+      setEarlier(saved.earlierSeen ? {} : earlierAnswers(data, choices))
+    },
+  })
 
   const bind = useCallback((id, el) => {
     if (el) {
@@ -386,27 +400,27 @@ export function App({ data }) {
     [data.cards, verdicts, exported],
   )
 
-  useEffect(() => {
-    if (!wantScroll.current) {
-      return
-    }
-    wantScroll.current = false
-    nodes.current.get(cursor)?.scrollIntoView({
+  const reveal = useCallback(id => {
+    scrolledAt.current = performance.now()
+    nodes.current.get(id)?.scrollIntoView({
       block: 'center',
       behavior: matchMedia('(prefers-reduced-motion: reduce)').matches
         ? 'auto'
         : 'smooth',
     })
-  }, [cursor])
+  }, [])
+
+  useEffect(() => {
+    if (!wantScroll.current) {
+      return
+    }
+    wantScroll.current = false
+    reveal(cursor)
+  }, [cursor, reveal])
 
   const setVerdict = useCallback(
     (id, val) => {
-      const next = { ...verdicts }
-      if (val) {
-        next[id] = val
-      } else {
-        delete next[id]
-      }
+      const next = mergeEdits(verdicts, { [id]: val })
 
       // Under a verdict filter the card just judged leaves the list. The cursor
       // steps to the one closing over it — not out of the page with the card,
@@ -418,7 +432,7 @@ export function App({ data }) {
           i === -1 ? null : (visible[i + 1] ?? visible[i - 1] ?? null)
         setCursor(successor?.id ?? null)
       }
-      setVerdicts(next)
+      setVerdicts(prev => mergeEdits(prev, { [id]: val }))
     },
     [verdicts, data.cards, cls, verdictFilter, q, visible],
   )
@@ -445,6 +459,16 @@ export function App({ data }) {
     [visible, cursor],
   )
 
+  // One timer rather than one per message: two messages inside five seconds and
+  // the first one's timer wipes the second.
+  const say = useCallback(text => {
+    setMsg(text)
+    clearTimeout(msgTimer.current)
+    msgTimer.current = setTimeout(() => {
+      setMsg('')
+    }, 5000)
+  }, [])
+
   // A queue of a hundred cards is read one at a time, and every verdict on it
   // was a click on a small button somewhere down the page.
   useEffect(() => {
@@ -452,6 +476,7 @@ export function App({ data }) {
       if (e.metaKey || e.ctrlKey || e.altKey) {
         return
       }
+      tabbing.current = e.key === 'Tab'
       const t = e.target
       if (t && /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName)) {
         if (e.key === 'Escape') {
@@ -493,7 +518,21 @@ export function App({ data }) {
       }
       e.preventDefault()
       const id = visible.some(c => c.id === cursor) ? cursor : visible[0]?.id
-      if (!id) {
+      // a key held down would answer the whole of an Unreviewed queue
+      if (!id || e.repeat) {
+        return
+      }
+      const el = nodes.current.get(id)
+      // Scrolled away from by hand, the card under the cursor is not the one
+      // being read. A scroll of the page's own is still on its way to it.
+      if (
+        el &&
+        performance.now() - scrolledAt.current > SCROLL_MS &&
+        !inView(el, headerEl.current.offsetHeight)
+      ) {
+        setCursor(id)
+        reveal(id)
+        say('This card was off screen. Press the key again to answer it.')
         return
       }
       if (id !== cursor) {
@@ -502,11 +541,31 @@ export function App({ data }) {
       }
       setVerdict(id, answer)
     }
+    // tabbing into a card makes it the one the keys answer
+    function onFocusIn() {
+      if (!tabbing.current) {
+        return
+      }
+      tabbing.current = false
+      const [id, el] =
+        [...nodes.current].find(([, node]) =>
+          node.contains(document.activeElement),
+        ) ?? []
+      if (id) {
+        setCursor(id)
+        // the browser scrolls a control only as far as under the header
+        if (!inView(el, headerEl.current.offsetHeight)) {
+          reveal(id)
+        }
+      }
+    }
     document.addEventListener('keydown', onKey)
+    document.addEventListener('focusin', onFocusIn)
     return () => {
       document.removeEventListener('keydown', onKey)
+      document.removeEventListener('focusin', onFocusIn)
     }
-  }, [move, toggleKeys, setVerdict, visible, cursor, choices])
+  }, [move, toggleKeys, setVerdict, reveal, say, visible, cursor, choices])
 
   // Changing a filter can also strand the cursor on a card that is no longer
   // listed; there is no position to hold on to, so it goes to the top.
@@ -516,16 +575,6 @@ export function App({ data }) {
     }
     setCursor(visible.length ? visible[0].id : null)
   }, [visible, cursor])
-
-  // One timer rather than one per message: two messages inside five seconds and
-  // the first one's timer wipes the second.
-  const say = useCallback(text => {
-    setMsg(text)
-    clearTimeout(msgTimer.current)
-    msgTimer.current = setTimeout(() => {
-      setMsg('')
-    }, 5000)
-  }, [])
 
   function exportTsv() {
     const blob = new Blob([toTsv(data.cards, verdicts)], {
@@ -557,12 +606,22 @@ export function App({ data }) {
       }
       setVerdicts(prev => mergeEdits(prev, res.changes))
       setExported(prev => mergeEdits(prev, res.changes))
+      const replaced = countReplaced([[verdicts, res.changes]])
       say(
-        `${res.applied} verdict${res.applied === 1 ? '' : 's'} read in${
-          res.unknown
-            ? `, ${res.unknown} for models this portal does not carry`
-            : ''
-        }.`,
+        `${[
+          `${res.applied} verdict${res.applied === 1 ? '' : 's'} read in`,
+          ...(replaced
+            ? [
+                `replacing yours on ${replaced} card${replaced === 1 ? '' : 's'}`,
+              ]
+            : []),
+          ...(res.unknown
+            ? [`${res.unknown} for models this portal does not carry`]
+            : []),
+          ...(res.unoffered
+            ? [`${res.unoffered} with an answer this portal does not offer`]
+            : []),
+        ].join(', ')}.`,
       )
     })
     reader.readAsText(file)
@@ -582,11 +641,46 @@ export function App({ data }) {
       .map(k => ({ k, label: data.classes[k].label, n: clsCounts[k] })),
   )
 
+  const earlierCount = earlierSeen ? 0 : Object.keys(earlier).length
+
   const pct = x => `${data.cards.length ? (x / data.cards.length) * 100 : 0}%`
 
   return (
     <>
-      <header>
+      <header ref={headerEl}>
+        {failed ? (
+          <div className="unsaved" role="alert">
+            Answers are not being saved: this browser’s storage is full or
+            blocked. Export before you leave the page.
+          </div>
+        ) : null}
+        {earlierCount ? (
+          <div className="earlier" role="status">
+            This browser has {earlierCount} answer
+            {earlierCount === 1 ? '' : 's'} from an earlier build, for a
+            prediction of the same file name. Use them only if the prediction
+            has not been rerun since.{' '}
+            <button
+              type="button"
+              id="useearlier"
+              onClick={() => {
+                setVerdicts(prev => ({ ...earlier, ...prev }))
+                setEarlierSeen(true)
+              }}
+            >
+              Use them
+            </button>{' '}
+            <button
+              type="button"
+              id="leaveearlier"
+              onClick={() => {
+                setEarlierSeen(true)
+              }}
+            >
+              Leave them out
+            </button>
+          </div>
+        ) : null}
         <h1>{data.title}</h1>
         <span className="eyebrow">{data.eyebrow}</span>
         <span className="counts">

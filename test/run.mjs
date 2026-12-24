@@ -22,6 +22,7 @@ import {
   fetchHubConfig,
   hubTracks,
   hubUrl,
+  portalIdOf,
   trackFromHub,
   usesCsi,
 } from '../lib/prepare.mjs'
@@ -778,6 +779,28 @@ check(
 
 fs.rmSync(flaky.dir, { recursive: true, force: true })
 fs.rmSync(dead.dir, { recursive: true, force: true })
+
+// --- a review is stored under the prediction it reviews ------------------
+
+const reruns = fs.mkdtempSync(path.join(os.tmpdir(), 'gene-review-reruns-'))
+const rerun = (name, text) => {
+  const file = path.join(reruns, name)
+  fs.writeFileSync(file, text)
+  return portalIdOf('hg38', '/runs/tiberius.gff3', file)
+}
+const firstRun = rerun('a', 'chr1\tg1.t1')
+check(
+  'a portal id names the assembly and the prediction',
+  /^hg38-tiberius_gff3-[0-9a-f]{12}$/.test(firstRun),
+  true,
+)
+check('the same prediction keeps it', rerun('b', 'chr1\tg1.t1'), firstRun)
+check(
+  'and another run under the same file name does not',
+  rerun('c', 'chr7\tg1.t1') === firstRun,
+  false,
+)
+fs.rmSync(reruns, { recursive: true, force: true })
 
 // --- the page carries an inlined capture once, not twice ------------------
 

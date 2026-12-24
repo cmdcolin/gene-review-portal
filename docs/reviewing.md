@@ -13,6 +13,9 @@ back.
 | <kbd>/</kbd>                           | search                                                |
 | <kbd>?</kbd>                           | show these keys                                       |
 
+A key pressed while the card under the cursor is scrolled off screen brings the
+card back without answering it. Press the key again to answer.
+
 With the verdict filter on **Unreviewed**, each card leaves the queue once
 answered, and the cursor moves to the next.
 
@@ -52,6 +55,24 @@ Answers live in the reviewer's browser until **Export** writes them as TSV.
 **Import** reads that TSV back, for a second reviewer or a second machine. The
 button counts the answers given since the last export or import, as
 `Export · 3 new`.
+
+Import adds the file's answers to the ones already here. Where both answer a
+card the file's wins, and the message says how many it replaced. A row the file
+leaves `unreviewed` changes nothing.
+
+Tabs open on the same portal share one review. If the browser refuses to store
+an answer, because its storage is full or blocked, a red bar says so: Export
+before you leave the page.
+
+A review belongs to one prediction file. A rebuild from the same file keeps it,
+whatever `--max` is. A new run of the gene finder starts an empty one, since it
+numbers its models afresh. For a prediction given as a URL, so does another
+`--region`. To carry answers over, Export from the old portal before you replace
+it and Import into the new one. A model whose ID now names a different locus is
+skipped.
+
+Portals built before this kept one review per file name. Where the browser still
+has such answers, the page offers them: use them if the prediction is the same.
 
 ## What comes out
 

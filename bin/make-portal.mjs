@@ -33,7 +33,9 @@ import {
   fetchHubConfig,
   fetchRegions,
   hubTracks,
+  earlierIdOf,
   isUrl,
+  portalIdOf,
   listHubs,
   prepareBam,
   prepareBed,
@@ -365,7 +367,6 @@ const assembly =
 if (hubAssembly) {
   hubAssembly.name = assembly
 }
-const portalId = `${assembly}-${path.basename(opts.prediction).replaceAll(/\W+/g, '_')}`
 
 function copyAlongside(input, dir) {
   fs.mkdirSync(dir, { recursive: true })
@@ -414,13 +415,20 @@ function readable(input, name) {
   }
   const local = path.join(scratch, `${name}.gff`)
   console.log(`  fetching ${opts.region.join(', ')} from ${input}`)
-  return fetchRegions(input, opts.region, local)
+  // in one order, since the portal's id is of what is fetched
+  return fetchRegions(input, opts.region.toSorted(), local)
 }
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'make-portal-'))
+// with no reference nothing reads a remote prediction, and no card needs an id
+const predictionFile =
+  opts.reference || !isUrl(opts.prediction)
+    ? readable(opts.prediction, 'prediction')
+    : undefined
+const portalId = portalIdOf(assembly, opts.prediction, predictionFile)
 const { rows, tally, total } = opts.reference
   ? classify({
-      predictionFile: readable(opts.prediction, 'prediction'),
+      predictionFile,
       referenceFile: readable(opts.reference, 'reference'),
       refNames,
     })
@@ -683,6 +691,7 @@ if (opts.measurement && rows.length) {
 const title = opts.title ?? `${assembly} gene models`
 const data = {
   portalId,
+  earlierId: earlierIdOf(assembly, opts.prediction),
   title,
   eyebrow: [
     assembly,

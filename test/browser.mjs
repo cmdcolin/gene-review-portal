@@ -85,6 +85,7 @@ async function check(name, produce, expected) {
 }
 
 const browser = await puppeteer.launch({
+  protocolTimeout: 20_000,
   headless: true,
   args: ['--no-sandbox'],
 })
@@ -373,6 +374,8 @@ const tsv = [
   `${ids[1]}\tx\tx\t1\t+\t\treject`,
   `${ids[3]}\tx\tx\t1\t+\t\tunreviewed`,
   'some-other-model\tx\tx\t1\t+\t\tedit',
+  // the same id on another chromosome is another run's model
+  `${ids[4]}\tx\tchrElsewhere:1-900\t1\t+\t\tkeep`,
 ].join('\n')
 await page.evaluate(t => {
   const dt = new DataTransfer()
@@ -397,17 +400,126 @@ await check(
   () => verdictOf(ids[1]),
   'reject',
 )
-await check('an imported "unreviewed" clears one', () => verdictOf(ids[3]), '')
+await check(
+  'an imported "unreviewed" leaves the answer here alone',
+  () => verdictOf(ids[3]),
+  'edit',
+)
+await check(
+  'and a model of the same id somewhere else is not this one',
+  () => verdictOf(ids[4]),
+  '',
+)
 await check(
   'and the count separates the rows it could place from the rows it could not',
   () => text('#msg'),
-  '3 verdicts read in, 1 for models this portal does not carry.',
+  '2 verdicts read in, replacing yours on 1 card, 2 for models this portal does not carry.',
 )
 
 await page.click('#export')
 await check('an export clears the count', () => text('#export'), 'Export')
 await page.reload({ waitUntil: 'load' })
 await check('and it stays clear', () => text('#export'), 'Export')
+
+// Two tabs on one portal each used to write the whole review, so the last one
+// to save took the other's answers with it.
+const second = await browser.newPage()
+await second.goto(page.url(), { waitUntil: 'load' })
+const verdictIn = (p, id) =>
+  p.$eval(`.card[data-id="${id}"]`, e => e.dataset.verdict)
+const answerIn = async (p, id, v) => {
+  await p.bringToFront()
+  await p.click(`.card[data-id="${id}"] .verdicts button[data-v="${v}"]`)
+}
+await answerIn(page, ids[4], 'keep')
+await check(
+  'an answer in one tab shows in the other',
+  () => verdictIn(second, ids[4]),
+  'keep',
+)
+await answerIn(second, ids[3], 'reject')
+await check('and back', () => verdictOf(ids[3]), 'reject')
+await page.bringToFront()
+await page.reload({ waitUntil: 'load' })
+await check(
+  'and both are still there after a reload',
+  async () => [await verdictOf(ids[3]), await verdictOf(ids[4])],
+  ['reject', 'keep'],
+)
+await second.close()
+
+await page.focus(`.card[data-id="${ids[2]}"] .verdicts button[data-v="keep"]`)
+await page.keyboard.press('Tab')
+await check('tabbing into a card moves the cursor to it', current, ids[2])
+
+// A key answers the card under the cursor, which the mouse may have scrolled
+// off the screen since.
+await page.evaluate(() => {
+  document.activeElement.blur()
+  document.body.style.paddingBottom = '3000px'
+})
+await page.keyboard.press('k')
+await check('the cursor goes back a card', current, ids[1])
+await new Promise(resolve => {
+  setTimeout(resolve, 1500)
+})
+await page.evaluate(() => {
+  scrollTo({ top: document.body.scrollHeight, behavior: 'instant' })
+})
+await page.keyboard.press('1')
+await check(
+  'a key for a card off screen brings it back first',
+  () => text('#msg'),
+  'This card was off screen. Press the key again to answer it.',
+)
+await check('leaving its answer', () => verdictOf(ids[1]), 'reject')
+await page.keyboard.press('1')
+await check(
+  'and answers it when pressed again',
+  () => verdictOf(ids[1]),
+  'keep',
+)
+
+// Reviews used to be stored by file name alone, which two runs share: those
+// answers are offered, and only the reviewer can say they are of this run.
+const offer = () => page.$$eval('.earlier', e => e.length)
+await check('with no earlier review there is nothing to offer', offer, 0)
+const startOver = () =>
+  page.evaluate(id => {
+    localStorage.clear()
+    localStorage.setItem(
+      'gene-review:test-prediction_gff3',
+      JSON.stringify({ verdicts: { [id]: 'edit', gone: 'keep' } }),
+    )
+  }, ids[2])
+await startOver()
+await page.reload({ waitUntil: 'load' })
+await check('an earlier review is offered', offer, 1)
+await check('and not applied unasked', () => verdictOf(ids[2]), '')
+await page.click('#useearlier')
+await check('it lands when taken up', () => verdictOf(ids[2]), 'edit')
+await page.reload({ waitUntil: 'load' })
+await check('and is offered once', offer, 0)
+await startOver()
+await page.reload({ waitUntil: 'load' })
+await page.click('#leaveearlier')
+await page.reload({ waitUntil: 'load' })
+await check(
+  'turned down, it stays out',
+  async () => [await offer(), await verdictOf(ids[2])],
+  [0, ''],
+)
+
+const alerts = () => page.$$eval('.unsaved', e => e.length)
+await check('a page whose saves land raises no alarm', alerts, 0)
+await page.evaluate(() => {
+  Storage.prototype.setItem = () => {
+    throw new DOMException('full', 'QuotaExceededError')
+  }
+})
+await page.keyboard.press('j')
+await page.keyboard.press('2')
+await check('and one the browser refuses to save says so', alerts, 1)
 
 // Hydration is only clean if the string the generator rendered matches what the
 // browser builds from the same data — a mismatch is a console error, and this
